@@ -1,0 +1,130 @@
+
+name: Build B1 nRF51822 SWD firmware
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-b1-swd.yml'
+      - 'main/platform.c'
+      - 'components/blackmagic/blackmagic/**'
+      - 'sdkconfig'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source and pinned submodules
+        uses: actions/checkout@v4
+        with:
+          ref: 2f58e68c22b46e27bfc8942f7854c82f5ed24de5
+          submodules: recursive
+
+      - name: Apply nRF51822 SWD startup changes and AP config compile fix
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('main/platform.c')
+          s = p.read_text()
+          old = "\n".join([
+              "  gpio_clear(_, SWCLK_PIN);",
+              "  gpio_clear(_, SWDIO_PIN);",
+              "",
+              "  gpio_enable(SWCLK_PIN, GPIO_OUTPUT);",
+              "  gpio_enable(SWDIO_PIN, GPIO_OUTPUT);",
+              "",
+          ])
+          new = "\n".join([
+              "  gpio_clear(_, SWCLK_PIN);",
+              "  /* nRF51 SWDIO is also nRESET: keep it HIGH before the first SWCLK edge. */",
+              "  gpio_set(_, SWDIO_PIN);",
+              "",
+              "  gpio_enable(SWCLK_PIN, GPIO_OUTPUT);",
+              "  gpio_enable(SWDIO_PIN, GPIO_OUTPUT);",
+              "",
+              "  /* Nordic nRF51 debug interface requires SWD clocks >= 125 kHz. */",
+              "  platform_max_frequency_set(150000);",
+              "",
+          ])
+          if s.count(old) != 1:
+              raise SystemExit('STOP: platform.c did not match the expected B1 source exactly; no files were changed.')
+          p.write_text(s.replace(old, new, 1))
+
+          # The AP-only sdkconfig leaves CONFIG_ESP_WIFI_IS_STATION undefined.
+          # Guard its use in a C expression so GCC does not reject the build.
+          p = Path('main/platform.c')
+          s = p.read_text()
+          old = '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0 || CONFIG_ESP_WIFI_IS_STATION) {'
+          new = "\n".join([
+              "#ifdef CONFIG_ESP_WIFI_IS_STATION",
+              '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0 || CONFIG_ESP_WIFI_IS_STATION) {',
+              "#else",
+              '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0) {',
+              "#endif",
+          ])
+          if s.count(old) != 1:
+              raise SystemExit('STOP: Wi-Fi config expression did not match exactly once.')
+          p.write_text(s.replace(old, new, 1))
+
+          p = Path('components/blackmagic/blackmagic/src/target/adiv5_swdp.c')
+          s = p.read_text()
+          old = "\n".join([
+              "\t/* DORMANT-> SWD sequence*/",
+              "\tinitial_dp->seq_out(0xffffffff, 32);",
+              "\tinitial_dp->seq_out(0xffffffff, 32);",
+              "",
+          ])
+          new = "\n".join([
+              "\t/* DORMANT-> SWD sequence*/",
+              "\tinitial_dp->seq_out(0xffffffff, 32);",
+              "\tinitial_dp->seq_out(0xffffffff, 32);",
+              "\t/* nRF51: send 160 SWCLK cycles with SWDIO HIGH before selection alert. */",
+              "\tinitial_dp->seq_out(0xffffffff, 32);",
+              "\tinitial_dp->seq_out(0xffffffff, 32);",
+              "\tinitial_dp->seq_out(0xffffffff, 32);",
+              "",
+          ])
+          if s.count(old) != 1:
+              raise SystemExit('STOP: adiv5_swdp.c did not match the expected pinned Black Magic source exactly; no firmware was built.')
+          p.write_text(s.replace(old, new, 1))
+          print('Both source changes applied exactly once.')
+          PY
+
+      - name: Build with ESP8266 RTOS SDK v3.4 toolchain
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/project" \
+            -w /project \
+            mbenabda/esp8266-rtos-sdk:v3.4 make
+
+      - name: Collect and verify firmware images
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp build/bootloader/bootloader.bin out/
+          cp build/blackmagic.bin out/
+          cp build/partitions_two_ota.bin out/
+          cp build/ota_data_initial.bin out/
+          {
+            echo "B1 source commit: $(git rev-parse HEAD)"
+            echo "Black Magic submodule: $(git -C components/blackmagic/blackmagic rev-parse HEAD)"
+            echo "ESP8266 RTOS SDK submodule: $(git -C ESP8266_RTOS_SDK rev-parse HEAD)"
+            echo "Target: ESP8266 / 4 MB flash / OTA partition layout"
+            echo "Patch: guard AP/STA config macro; nRF51 SWDIO HIGH at startup; 160 explicit SWCLK clocks before selection alert; 150 kHz request"
+          } > out/BUILD_INFO.txt
+          (cd out && sha256sum *.bin > SHA256SUMS.txt)
+          test -s out/bootloader.bin
+          test -s out/blackmagic.bin
+          test -s out/partitions_two_ota.bin
+          test -s out/ota_data_initial.bin
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: B1-nRF51822-SWD-firmware
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
