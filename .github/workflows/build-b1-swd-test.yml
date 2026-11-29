@@ -1,0 +1,136 @@
+
+name: Build B1 nRF51822 SWD firmware (test)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-b1-swd-test.yml'
+      - 'main/platform.c'
+      - 'components/blackmagic/blackmagic/**'
+      - 'sdkconfig'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pinned source
+        uses: actions/checkout@v4
+        with:
+          ref: 2f58e68c22b46e27bfc8942f7854c82f5ed24de5
+          submodules: false
+
+      - name: Initialize pinned submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add url."https://github.com/eclipse-tinydtls/tinydtls.git".insteadOf "https://git.eclipse.org/r/tinydtls/org.eclipse.tinydtls"
+          git config --global --add url."https://github.com/eclipse-tinydtls/tinydtls.git".insteadOf "https://git.eclipse.org/gitroot/tinydtls/org.eclipse.tinydtls"
+          git submodule update --init --recursive
+          test "$(git -C ESP8266_RTOS_SDK rev-parse HEAD)" = "e3348ac7eaf1d91d73a9de1eda2c430ef1afe4bc"
+          test "$(git -C components/blackmagic/blackmagic rev-parse HEAD)" = "fdf37dbfa6c9bb3a495d3f6c413e7d621cad02b3"
+          test "$(git -C ESP8266_RTOS_SDK/components/coap/libcoap/ext/tinydtls rev-parse HEAD)" = "3b24a701ed5b0785306aa732e739ecb1eb3d03f8"
+
+      - name: Apply B1 SWD startup patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("main/platform.c")
+          s = p.read_text()
+
+          old = "\n".join([
+              "  gpio_clear(_, SWCLK_PIN);",
+              "  gpio_clear(_, SWDIO_PIN);",
+              "",
+              "  gpio_enable(SWCLK_PIN, GPIO_OUTPUT);",
+              "  gpio_enable(SWDIO_PIN, GPIO_OUTPUT);",
+              "",
+          ])
+
+          new = "\n".join([
+              "  gpio_clear(_, SWCLK_PIN);",
+              "  /* Keep nRF51822 SWDIO/nRESET HIGH before clocking. */",
+              "  gpio_set(_, SWDIO_PIN);",
+              "",
+              "  gpio_enable(SWCLK_PIN, GPIO_OUTPUT);",
+              "  gpio_enable(SWDIO_PIN, GPIO_OUTPUT);",
+              "",
+              "  /* Use a conservative SWD clock during target detection. */",
+              "  platform_max_frequency_set(150000);",
+              "",
+          ])
+
+          if s.count(old) != 1:
+              raise SystemExit("STOP: platform GPIO section did not match exactly.")
+
+          s = s.replace(old, new, 1)
+
+          old_wifi = '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0 || CONFIG_ESP_WIFI_IS_STATION) {'
+          new_wifi = "\n".join([
+              "#ifdef CONFIG_ESP_WIFI_IS_STATION",
+              '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0 || CONFIG_ESP_WIFI_IS_STATION) {',
+              "#else",
+              '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0) {',
+              "#endif",
+          ])
+
+          if s.count(old_wifi) != 1:
+              raise SystemExit("STOP: Wi-Fi configuration line did not match exactly.")
+
+          p.write_text(s.replace(old_wifi, new_wifi, 1))
+          print("B1 platform patches applied.")
+          PY
+
+      - name: Build ESP8266 firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/project" \
+            -w /project \
+            mbenabda/esp8266-rtos-sdk:v3.4 \
+            make
+
+      - name: Collect and verify BIN files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s build/blackmagic.bin
+          mkdir -p out
+
+          find build -type f -name '*.bin' -print0 |
+          while IFS= read -r -d '' file; do
+            cp --parents "$file" out/
+          done
+
+          test -n "$(find out -type f -name '*.bin' -print -quit)"
+
+          {
+            echo "B1 source commit: $(git rev-parse HEAD)"
+            echo "Black Magic commit: $(git -C components/blackmagic/blackmagic rev-parse HEAD)"
+            echo "ESP8266 SDK commit: $(git -C ESP8266_RTOS_SDK rev-parse HEAD)"
+            echo "Target: ESP8266, 4 MB flash"
+            echo "SWDIO startup level: HIGH"
+            echo "Requested SWD frequency: 150 kHz"
+            echo "All generated BIN files are included below."
+            find out -type f -name '*.bin' -print
+            echo "Experimental build: hardware SWD validation is still required."
+          } > out/BUILD_INFO.txt
+
+          (
+            cd out
+            find . -type f -name '*.bin' -print0 |
+              xargs -0 sha256sum > SHA256SUMS.txt
+          )
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: B1-nRF51822-SWD-test
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
