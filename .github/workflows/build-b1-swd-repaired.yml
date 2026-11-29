@@ -1,0 +1,142 @@
+
+name: Build B1 nRF51822 SWD firmware (repaired)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-b1-swd-repaired.yml'
+      - 'main/platform.c'
+      - 'components/blackmagic/blackmagic/**'
+      - 'sdkconfig'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pinned source without submodules
+        uses: actions/checkout@v4
+        with:
+          ref: 2f58e68c22b46e27bfc8942f7854c82f5ed24de5
+          submodules: false
+
+      - name: Initialize pinned submodules using the maintained tinyDTLS mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add url."https://github.com/eclipse-tinydtls/tinydtls.git".insteadOf "https://git.eclipse.org/r/tinydtls/org.eclipse.tinydtls"
+          git config --global --add url."https://github.com/eclipse-tinydtls/tinydtls.git".insteadOf "https://git.eclipse.org/gitroot/tinydtls/org.eclipse.tinydtls"
+          git submodule update --init --recursive
+          test "$(git -C ESP8266_RTOS_SDK rev-parse HEAD)" = "e3348ac7eaf1d91d73a9de1eda2c430ef1afe4bc"
+          test "$(git -C components/blackmagic/blackmagic rev-parse HEAD)" = "fdf37dbfa6c9bb3a495d3f6c413e7d621cad02b3"
+          test "$(git -C ESP8266_RTOS_SDK/components/coap/libcoap/ext/tinydtls rev-parse HEAD)" = "3b24a701ed5b0785306aa732e739ecb1eb3d03f8"
+
+      - name: Apply verified B1 and nRF51822 SWD source patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('main/platform.c')
+          s = p.read_text()
+          old = "\n".join([
+              "  gpio_clear(_, SWCLK_PIN);",
+              "  gpio_clear(_, SWDIO_PIN);",
+              "",
+              "  gpio_enable(SWCLK_PIN, GPIO_OUTPUT);",
+              "  gpio_enable(SWDIO_PIN, GPIO_OUTPUT);",
+              "",
+          ])
+          new = "\n".join([
+              "  gpio_clear(_, SWCLK_PIN);",
+              "  /* nRF51 SWDIO is also nRESET: keep it HIGH before the first SWCLK edge. */",
+              "  gpio_set(_, SWDIO_PIN);",
+              "",
+              "  gpio_enable(SWCLK_PIN, GPIO_OUTPUT);",
+              "  gpio_enable(SWDIO_PIN, GPIO_OUTPUT);",
+              "",
+              "  /* Request a conservative SWD clock for the nRF51822 target. */",
+              "  platform_max_frequency_set(150000);",
+              "",
+          ])
+          if s.count(old) != 1:
+              raise SystemExit('STOP: main/platform.c did not match the pinned source exactly.')
+          s = s.replace(old, new, 1)
+
+          old_wifi = '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0 || CONFIG_ESP_WIFI_IS_STATION) {'
+          new_wifi = "\n".join([
+              "#ifdef CONFIG_ESP_WIFI_IS_STATION",
+              '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0 || CONFIG_ESP_WIFI_IS_STATION) {',
+              "#else",
+              '    if(strcmp(CONFIG_ESP_WIFI_SSID, "auto") == 0) {',
+              "#endif",
+          ])
+          if s.count(old_wifi) != 1:
+              raise SystemExit('STOP: Wi-Fi config expression did not match exactly once.')
+          p.write_text(s.replace(old_wifi, new_wifi, 1))
+
+          p = Path('components/blackmagic/blackmagic/src/target/adiv5_swdp.c')
+          s = p.read_text()
+          old_swd = "\n".join([
+              "  /* DORMANT-> SWD sequence*/",
+              "  initial_dp->seq_out(0xffffffff, 32);",
+              "  initial_dp->seq_out(0xffffffff, 32);",
+              "  /* 128 bit selection alert sequence for SW-DP-V2 */",
+          ])
+          new_swd = "\n".join([
+              "  /* DORMANT-> SWD sequence*/",
+              "  initial_dp->seq_out(0xffffffff, 32);",
+              "  initial_dp->seq_out(0xffffffff, 32);",
+              "  /* nRF51 wake-up: 160 SWCLK cycles with SWDIO HIGH. */",
+              "  initial_dp->seq_out(0xffffffff, 32);",
+              "  initial_dp->seq_out(0xffffffff, 32);",
+              "  initial_dp->seq_out(0xffffffff, 32);",
+              "  /* 128 bit selection alert sequence for SW-DP-V2 */",
+          ])
+          if s.count(old_swd) != 1:
+              raise SystemExit('STOP: adiv5_swdp.c did not match the pinned source exactly.')
+          p.write_text(s.replace(old_swd, new_swd, 1))
+          print('Verified source patches applied exactly once.')
+          PY
+
+      - name: Build with ESP8266 RTOS SDK v3.4 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/project" \
+            -w /project \
+            mbenabda/esp8266-rtos-sdk:v3.4 \
+            make
+
+      - name: Collect and verify firmware images
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp build/bootloader/bootloader.bin out/
+          cp build/blackmagic.bin out/
+          cp build/partitions_two_ota.bin out/
+          cp build/ota_data_initial.bin out/
+          {
+            echo "B1 source commit: $(git rev-parse HEAD)"
+            echo "Black Magic submodule: $(git -C components/blackmagic/blackmagic rev-parse HEAD)"
+            echo "ESP8266 RTOS SDK submodule: $(git -C ESP8266_RTOS_SDK rev-parse HEAD)"
+            echo "Target: ESP8266 / 4 MB flash / OTA partition layout"
+            echo "Patch: AP/STA config guard; nRF51 SWDIO HIGH at startup; 160 SWCLK clocks; 150 kHz request"
+            echo "Note: build output is experimental and requires hardware SWD validation."
+          } > out/BUILD_INFO.txt
+          (cd out && sha256sum *.bin > SHA256SUMS.txt)
+          test -s out/bootloader.bin
+          test -s out/blackmagic.bin
+          test -s out/partitions_two_ota.bin
+          test -s out/ota_data_initial.bin
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: B1-nRF51822-SWD-firmware
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
