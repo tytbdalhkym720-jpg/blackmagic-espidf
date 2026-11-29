@@ -1,0 +1,93 @@
+name: Build B1 SWD Firmware
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-b1-swd.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: 2f58e68c22b46e27bfc8942f7854c82f5ed24de5
+          submodules: false
+
+      - name: Initialize submodules
+        shell: bash
+        run: |
+          set -e
+          git submodule update --init
+          git -C ESP8266_RTOS_SDK submodule update --init
+          COAP_GITMODULES="ESP8266_RTOS_SDK/components/coap/libcoap/.gitmodules"
+          if [ -f "$COAP_GITMODULES" ]; then
+            sed -i 's#https://git.eclipse.org/r/tinydtls/org.eclipse.tinydtls#https://github.com/eclipse-tinydtls/tinydtls.git#g' "$COAP_GITMODULES"
+            sed -i 's#https://git.eclipse.org/gitroot/tinydtls/org.eclipse.tinydtls#https://github.com/eclipse-tinydtls/tinydtls.git#g' "$COAP_GITMODULES"
+          fi
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+      - name: Apply B1 SWD fixes
+        shell: bash
+        run: |
+          set -e
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("main/platform.c")
+          s = p.read_text()
+          s = s.replace(
+              "gpio_set_direction(SWDIO_PIN, GPIO_MODE_OUTPUT);",
+              "gpio_set_level(SWDIO_PIN, 1);\n    gpio_set_direction(SWDIO_PIN, GPIO_MODE_OUTPUT);"
+          )
+          s = s.replace(
+              "platform_max_frequency_set(1000000);",
+              "platform_max_frequency_set(150000);"
+          )
+          p.write_text(s)
+
+          p = Path("src/platforms/common/adiv5_swdp.c")
+          if not p.exists():
+              candidates = list(Path(".").rglob("adiv5_swdp.c"))
+              if not candidates:
+                  raise SystemExit("adiv5_swdp.c not found")
+              p = candidates[0]
+          s = p.read_text()
+          s = s.replace("SWDP_SEQUENCE(64)", "SWDP_SEQUENCE(160)")
+          p.write_text(s)
+          PY
+
+      - name: Build firmware
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            mbenabda/esp8266-rtos-sdk:v3.4 \
+            make
+
+      - name: Collect firmware files
+        shell: bash
+        run: |
+          set -e
+          mkdir -p output
+          find . -type f \( \
+            -name "bootloader.bin" -o \
+            -name "blackmagic.bin" -o \
+            -name "partitions_two_ota.bin" -o \
+            -name "ota_data_initial.bin" \
+          \) -not -path "./output/*" -exec cp {} output/ \;
+          cd output
+          ls -lh
+          sha256sum *.bin > SHA256SUMS.txt
+          printf "B1 SWD build\n" > BUILD_INFO.txt
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: B1-nRF51822-SWD-firmware
+          path: output/
+          if-no-files-found: error
