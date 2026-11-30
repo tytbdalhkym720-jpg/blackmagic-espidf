@@ -92,8 +92,8 @@ jobs:
             -v "$GITHUB_WORKSPACE:/project" \
             -w /project \
             mbenabda/esp8266-rtos-sdk:v3.4 \
-            make
-
+            
+make IDF_PATH=/project/ESP8266_RTOS_SDK
       - name: Collect and verify BIN files
         shell: bash
         run: |
